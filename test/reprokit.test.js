@@ -17,6 +17,7 @@ import { runCli } from '../src/cli.js';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN_PATH = path.join(PROJECT_ROOT, 'bin', 'reprokit.js');
+const NODE_COMMAND = process.platform === 'win32' ? 'node.exe' : 'node';
 
 function makeTempRepo(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reprokit-test-'));
@@ -253,6 +254,8 @@ test('check --phase before -> fix -> check --phase after -> summary workflow', a
   assert.equal(afterParsed.status, 'VERIFIED_FIXED');
   assert.equal(afterParsed.exitCode, 0);
   assert.equal(afterParsed.revision, afterRevision);
+  assert.match(beforeRes.checkScript.sha256, /^[0-9a-f]{64}$/);
+  assert.deepEqual(afterParsed.checkScript, beforeRes.checkScript);
 
   const summary = buildSummary({ repoDir });
   assert.equal(summary.ready, true);
@@ -261,6 +264,7 @@ test('check --phase before -> fix -> check --phase after -> summary workflow', a
   assert.match(summary.markdown, /REPRODUCED/);
   assert.match(summary.markdown, /VERIFIED_FIXED/);
   assert.ok(summary.markdown.includes(beforeRevision) && summary.markdown.includes(afterRevision));
+  assert.ok(summary.markdown.includes(beforeRes.checkScript.sha256));
   assert.equal(summary.markdown.includes('\u2014'), false);
 
   fs.writeFileSync(reproScriptAbs, 'console.error("Error: Crash on ::"); process.exit(1);');
@@ -280,6 +284,50 @@ test('exit 1 is not proof without the configured output', (t) => {
   }
 });
 
+test('a replacement at the same check script path cannot verify both phases', (t) => {
+  const repoDir = makeTempRepo(t);
+  git(repoDir, 'init', '-q', '--template=');
+  git(repoDir, 'commit', '--allow-empty', '-qm', 'Synthetic revision');
+  const script = 'check.cjs';
+  fs.writeFileSync(path.join(repoDir, script), 'console.error("specific bug marker"); process.exit(1);');
+  assert.equal(runCheck(script, { repoDir, expectOutput: 'specific bug marker' }).status, 'REPRODUCED');
+
+  fs.writeFileSync(path.join(repoDir, script), 'process.exit(0);');
+  assert.equal(runCheck(script, { repoDir, phase: 'after' }).status, 'VERIFIED_FIXED');
+  const summary = buildSummary({ repoDir });
+  assert.equal(summary.before.command, summary.after.command);
+  assert.equal(summary.verdict, 'INCOMPLETE_PROOF');
+  assert.notEqual(summary.before.checkScript.sha256, summary.after.checkScript.sha256);
+});
+
+test('a check script that changes during execution has no verified identity', (t) => {
+  const repoDir = makeTempRepo(t);
+  const script = 'self-updating.cjs';
+  fs.writeFileSync(path.join(repoDir, script), 'require("node:fs").appendFileSync(__filename, "\\n// changed");');
+  const result = runCheck(script, { repoDir, phase: 'after' });
+  assert.equal(result.status, 'VERIFIED_FIXED');
+  assert.equal(result.checkScript, null);
+});
+
+test('individual shell command results remain useful but an opaque command cannot verify both phases', (t) => {
+  const repoDir = makeTempRepo(t);
+  git(repoDir, 'init', '-q', '--template=');
+  git(repoDir, 'commit', '--allow-empty', '-qm', 'Synthetic revision');
+  fs.writeFileSync(path.join(repoDir, 'check.cjs'), [
+    'if (!require("node:fs").existsSync("fixed")) {',
+    '  console.error("specific bug marker"); process.exit(1);',
+    '}',
+  ].join('\n'));
+  const command = `${NODE_COMMAND} check.cjs`;
+  assert.equal(runCheck(command, { repoDir, expectOutput: 'specific bug marker' }).status, 'REPRODUCED');
+  fs.writeFileSync(path.join(repoDir, 'fixed'), '');
+  assert.equal(runCheck(command, { repoDir, phase: 'after' }).status, 'VERIFIED_FIXED');
+  const summary = buildSummary({ repoDir });
+  assert.equal(summary.verdict, 'INCOMPLETE_PROOF');
+  assert.equal(summary.before.checkScript, null);
+  assert.equal(summary.after.checkScript, null);
+});
+
 test('a missing shell command is a launch error even if the diagnostic matches the expectation', (t) => {
   const repoDir = makeTempRepo(t);
   const result = runCheck('reprokit-no-such-program-4fb24', {
@@ -289,6 +337,54 @@ test('a missing shell command is a launch error even if the diagnostic matches t
   assert.equal(result.ok, false);
   assert.equal(result.status, 'LAUNCH_ERROR');
   assert.match(result.stderr, /reprokit-no-such-program-4fb24/);
+});
+
+test('Node failing to find its entry script is a launch error, not a reproduction', (t) => {
+  const repoDir = makeTempRepo(t);
+  for (const args of ['missing-entry-4fb24.cjs', '--stack-trace-limit=0 missing-entry-4fb24.cjs']) {
+    const result = runCheck(`${NODE_COMMAND} ${args}`, { repoDir, expectOutput: 'Cannot find module' });
+    assert.match(result.stderr, /Cannot find module .*missing-entry-4fb24\.cjs/);
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.status, 'LAUNCH_ERROR');
+    assert.equal(result.executionError, 'NODE_STARTUP_FAILED');
+    assert.equal(result.ok, false);
+  }
+});
+
+test('Node rejecting a command-line option is a launch error, not a reproduction', (t) => {
+  const repoDir = makeTempRepo(t);
+  for (const [flag, expectOutput] of [
+    ['--reprokit-invalid-node-option', 'bad option: --reprokit-invalid-node-option'],
+    ['--require', '--require requires an argument'],
+    ['--input-type=invalid', '--input-type must be'],
+  ]) {
+    const result = runCheck(`${NODE_COMMAND} ${flag}`, { repoDir, expectOutput });
+    assert.ok(result.stderr.includes(expectOutput));
+    assert.equal(result.exitCode, 9);
+    assert.equal(result.status, 'LAUNCH_ERROR');
+    assert.equal(result.executionError, 'NODE_STARTUP_FAILED');
+    assert.equal(result.ok, false);
+  }
+});
+
+test('a dependency error inside a running check can still reproduce a bug', (t) => {
+  const repoDir = makeTempRepo(t);
+  const script = 'check-dependency.cjs';
+  fs.writeFileSync(path.join(repoDir, script), 'require("./missing-dependency-4fb24.cjs");');
+  const result = runCheck(`${NODE_COMMAND} ${script}`, {
+    repoDir, expectOutput: "Cannot find module './missing-dependency-4fb24.cjs'"
+  });
+  assert.equal(result.status, 'REPRODUCED');
+  assert.equal(result.exitCode, 1);
+});
+
+test('exit 9 inside a running check is not necessarily a Node startup error', (t) => {
+  const repoDir = makeTempRepo(t);
+  const script = 'check-option.cjs';
+  fs.writeFileSync(path.join(repoDir, script), 'console.error("bad option: synthetic app option"); process.exit(9);');
+  const result = runCheck(script, { repoDir, expectOutput: 'bad option: synthetic app option' });
+  assert.equal(result.status, 'REPRODUCED');
+  assert.equal(result.exitCode, 9);
 });
 
 test('a zero exit never reproduces a failure even if the marker is printed', (t) => {
@@ -329,8 +425,8 @@ test('legacy output and history remain available but legacy verdicts do not veri
   const proofDir = path.join(repoDir, '.reprokit');
   fs.mkdirSync(proofDir);
   const legacy = {
-    before: { phase: 'before', command: 'old.cjs', status: 'REPRODUCED', exitCode: 1, output: 'old failure output' },
-    after: { phase: 'after', command: 'old.cjs', status: 'VERIFIED_FIXED', exitCode: 0, output: 'old pass output' }
+    before: { version: 2, phase: 'before', command: 'old.cjs', status: 'REPRODUCED', exitCode: 1, output: 'old failure output' },
+    after: { version: 2, phase: 'after', command: 'old.cjs', status: 'VERIFIED_FIXED', exitCode: 0, output: 'old pass output' }
   };
   const proofPath = path.join(proofDir, 'proof.json');
   fs.writeFileSync(proofPath, JSON.stringify(legacy));

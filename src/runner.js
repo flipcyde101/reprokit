@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { hash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -27,6 +28,32 @@ export function capturedOutputIncludes(stream, expected) {
   return (stream ?? '').slice(0, MAX_CAPTURED_CHARS).includes(expected);
 }
 
+function nodeStartupFailed(exitCode, stderr) {
+  if (exitCode === 9) {
+    const diagnostic = /^(?:[^\r\n]*[\\/])?node(?:js)?(?:\.exe)?: ([^\r\n]+)/im.exec(stderr)?.[1];
+    return diagnostic !== undefined &&
+      /^(?:bad option: |--\S+ (?:requires an argument|must be )|.+ is not allowed in NODE_OPTIONS)/.test(diagnostic);
+  }
+  // A missing entry point has an empty require stack, unlike a dependency error in the check.
+  return exitCode === 1 && /^node:internal\/modules\/cjs\/loader:\d+\r?$/m.test(stderr) &&
+    /^\[?Error: Cannot find module /m.test(stderr) &&
+    /^[ \t]+code: 'MODULE_NOT_FOUND',\r?\n[ \t]+requireStack: \[\]\r?$/m.test(stderr);
+}
+
+function readCheckScript(file) {
+  try {
+    const realPath = fs.realpathSync.native(file);
+    if (!fs.statSync(realPath).isFile()) return null;
+    return { path: realPath, sha256: hash('sha256', fs.readFileSync(realPath)) };
+  } catch {
+    return null;
+  }
+}
+
+export function sameCheckScript(before, after) {
+  return Boolean(before?.path && before.sha256 && before.path === after?.path && before.sha256 === after.sha256);
+}
+
 export function executeReproCommand(reproCmdOrScript, options = {}) {
   const repoDir = path.resolve(options.repoDir ?? process.cwd());
   const platform = options.platform ?? process.platform;
@@ -44,6 +71,8 @@ export function executeReproCommand(reproCmdOrScript, options = {}) {
   const ext = isExistingScript ? path.extname(candidateScript).toLowerCase() : '';
   const interpreter = ['.js', '.mjs', '.cjs'].includes(ext) ? process.execPath : ext === '.sh' ? 'sh' : null;
   const effectiveCommand = interpreter ? `${interpreter} ${rawInput}` : normalizeCommandForPlatform(rawInput, platform);
+  // Do not guess which file an opaque shell command will run.
+  const initialScript = interpreter ? readCheckScript(candidateScript) : null;
 
   const started = Date.now();
   const result = spawnSync(interpreter ?? effectiveCommand, interpreter ? [candidateScript] : [], {
@@ -64,11 +93,14 @@ export function executeReproCommand(reproCmdOrScript, options = {}) {
   const shellLaunchFailed = !interpreter && ([126, 127, 9009].includes(exitCode) ||
     /^'.+' is not recognized as an internal or external command,/m.test(result.stderr ?? ''));
   const executionError = result.error?.code ??
-    (shellLaunchFailed ? 'SHELL_LAUNCH_FAILED' : result.signal ? 'SIGNALLED' : null);
+    (result.signal ? 'SIGNALLED' : shellLaunchFailed ? 'SHELL_LAUNCH_FAILED' :
+      nodeStartupFailed(exitCode, result.stderr ?? '') ? 'NODE_STARTUP_FAILED' : null);
+  const finalScript = initialScript && readCheckScript(candidateScript);
 
   return {
     command: rawInput,
     effectiveCommand,
+    checkScript: sameCheckScript(initialScript, finalScript) ? initialScript : null,
     exitCode,
     executionError,
     signal: result.signal ?? null,

@@ -3,9 +3,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseIssueRef, fetchIssue } from './gh.js';
 import { extractCodeBlocks, extractStackRefs, findMatchingTests, extractIssueSignals } from './extract.js';
-import { capturedOutputIncludes, executeReproCommand, normalizeCommandForPlatform } from './runner.js';
+import { capturedOutputIncludes, executeReproCommand, normalizeCommandForPlatform, sameCheckScript } from './runner.js';
 
-const PROOF_VERSION = 2;
+const PROOF_VERSION = 3;
 
 export {
   parseIssueRef,
@@ -271,6 +271,7 @@ export function runCheck(reproCmdOrScript, options = {}) {
     expectedOutput,
     command: runResult.command,
     effectiveCommand: runResult.effectiveCommand,
+    checkScript: runResult.checkScript ?? null,
     exitCode: runResult.exitCode,
     executionError: runResult.executionError ?? null,
     signal: runResult.signal ?? null,
@@ -321,6 +322,7 @@ export function buildSummary(options = {}) {
   const ready = Boolean(before?.version === PROOF_VERSION && after?.version === PROOF_VERSION &&
     before.status === 'REPRODUCED' && after.status === 'VERIFIED_FIXED' &&
     before.revision && after.revision && before.command === after.command &&
+    sameCheckScript(before.checkScript, after.checkScript) &&
     before.recordedAt <= after.recordedAt && proof.history?.at(-1)?.phase === 'after');
   const verdict = ready ? 'VERIFIED_BEFORE_AND_AFTER' : 'INCOMPLETE_PROOF';
 
@@ -330,22 +332,22 @@ export function buildSummary(options = {}) {
   }
   lines.push(`- **Verdict:** \`${verdict}\``, '');
   if (!ready) {
-    lines.push('A complete proof needs a reproduced before run, then a passing after run of the same command, with both starting Git revisions recorded.', '');
+    lines.push('A complete proof needs a reproduced before run followed by a passing after run, with Git revisions recorded and the same unchanged check script supplied by path.', '');
   }
-  lines.push('| Phase | Command | Starting Git Revision | Exit Code | Status | Duration |');
-  lines.push('| --- | --- | --- | --- | --- | --- |');
+  lines.push('| Phase | Command | Starting Git Revision | Check SHA-256 | Exit Code | Status | Duration |');
+  lines.push('| --- | --- | --- | --- | --- | --- | --- |');
 
   for (const [label, record] of [
     ['before', before],
     ['after', after]
   ]) {
     if (!record) {
-      lines.push(`| \`${label}\` | (not recorded) | - | - | \`MISSING\` | - |`);
+      lines.push(`| \`${label}\` | (not recorded) | - | - | - | \`MISSING\` | - |`);
     } else {
       const escapedCmd = String(record.command).replace(/\|/g, '\\|');
       const status = record.version === PROOF_VERSION ? record.status : 'UNVERIFIED_LEGACY';
       lines.push(
-        `| \`${label}\` | \`${escapedCmd}\` | \`${record.revision ?? 'unavailable'}\` | \`${record.exitCode ?? '-'}\` | \`${status}\` | ${record.durationMs ?? '-'} ms |`
+        `| \`${label}\` | \`${escapedCmd}\` | \`${record.revision ?? 'unavailable'}\` | \`${record.checkScript?.sha256 ?? 'unavailable'}\` | \`${record.exitCode ?? '-'}\` | \`${status}\` | ${record.durationMs ?? '-'} ms |`
       );
     }
   }
