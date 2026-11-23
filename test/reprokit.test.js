@@ -381,10 +381,12 @@ test('a dependency error inside a running check can still reproduce a bug', (t) 
 test('exit 9 inside a running check is not necessarily a Node startup error', (t) => {
   const repoDir = makeTempRepo(t);
   const script = 'check-option.cjs';
-  fs.writeFileSync(path.join(repoDir, script), 'console.error("bad option: synthetic app option"); process.exit(9);');
-  const result = runCheck(script, { repoDir, expectOutput: 'bad option: synthetic app option' });
-  assert.equal(result.status, 'REPRODUCED');
-  assert.equal(result.exitCode, 9);
+  for (const expectOutput of ['bad option: synthetic app option', 'node.exe: application option rejected']) {
+    fs.writeFileSync(path.join(repoDir, script), `console.error(${JSON.stringify(expectOutput)}); process.exit(9);`);
+    const result = runCheck(script, { repoDir, expectOutput });
+    assert.equal(result.status, 'REPRODUCED');
+    assert.equal(result.exitCode, 9);
+  }
 });
 
 test('a zero exit never reproduces a failure even if the marker is printed', (t) => {
