@@ -1,8 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { parseIssueRef, fetchIssue } from './gh.js';
 import { extractCodeBlocks, extractStackRefs, findMatchingTests, extractIssueSignals } from './extract.js';
-import { executeReproCommand, normalizeCommandForPlatform } from './runner.js';
+import { capturedOutputIncludes, executeReproCommand, normalizeCommandForPlatform } from './runner.js';
+
+const PROOF_VERSION = 2;
 
 export {
   parseIssueRef,
@@ -51,7 +54,8 @@ function renderReproScript(issue, signals) {
 
   lines.push(
     '// Replace the failure stub below with the minimal deterministic reproduction.',
-    '// Exit non-zero while the bug is present (--phase before) and 0 once fixed (--phase after).',
+    '// Print a bug-specific diagnostic and exit non-zero only when the bug is present.',
+    '// Pass that diagnostic as --expect-output before the fix and exit 0 after the fix.',
     `console.error('Reproduction stub failing for ${issue.ref}');`,
     'process.exit(1);',
     ''
@@ -106,7 +110,7 @@ function renderIssueMarkdown(issue, signals, relArtifacts) {
     '## Workflow Commands',
     '',
     '```bash',
-    `reprokit check ${relArtifacts.reproScript} --phase before`,
+    `reprokit check ${relArtifacts.reproScript} --phase before --expect-output "<bug-specific diagnostic>"`,
     '# implement fix',
     `reprokit check ${relArtifacts.reproScript} --phase after`,
     'reprokit summary',
@@ -192,6 +196,48 @@ function loadLatestIssueMetadata(reproDir) {
   }
 }
 
+function startingRevision(repoDir) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+  const result = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], {
+    cwd: repoDir, env, encoding: 'utf8', windowsHide: true, timeout: 5000
+  });
+  const revision = result.stdout?.trim();
+  return result.status === 0 && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(revision) ? revision : null;
+}
+
+function readProof(proofPath) {
+  let proof;
+  try {
+    proof = JSON.parse(fs.readFileSync(proofPath, 'utf8'));
+  } catch {
+    throw new Error(`Cannot read evidence file at ${proofPath}; left unchanged.`);
+  }
+  if (!proof || typeof proof !== 'object' || Array.isArray(proof) ||
+    (proof.history != null && !Array.isArray(proof.history))) {
+    throw new Error(`Invalid evidence file at ${proofPath}; left unchanged.`);
+  }
+  return proof;
+}
+
+function verdictForRun(phase, result, expectedOutput) {
+  switch (result.executionError) {
+    case 'ETIMEDOUT': return ['TIMED_OUT', 'Command exceeded the timeout.'];
+    case 'SIGNALLED': return ['RUN_ERROR', `Command was terminated by ${result.signal}.`];
+    case 'ENOBUFS': return ['RUN_ERROR', 'Command output exceeded the capture buffer.'];
+    case null:
+    case undefined: break;
+    default: return ['LAUNCH_ERROR', `Command could not be launched (${result.executionError}).`];
+  }
+  if (!Number.isInteger(result.exitCode)) return ['RUN_ERROR', 'Command did not return an exit code.'];
+  if (phase === 'after') return [result.exitCode === 0 ? 'VERIFIED_FIXED' : 'STILL_FAILING', null];
+  if (result.exitCode === 0) return ['NOT_REPRODUCED', 'Command exited successfully.'];
+  if (!expectedOutput) return ['NOT_REPRODUCED', 'Supply --expect-output with a bug-specific diagnostic.'];
+  if (![result.stdout, result.stderr].some((stream) => capturedOutputIncludes(stream, expectedOutput))) {
+    return ['NOT_REPRODUCED', 'Expected diagnostic was not found in the captured output.'];
+  }
+  return ['REPRODUCED', null];
+}
+
 export function runCheck(reproCmdOrScript, options = {}) {
   const phase = String(options.phase ?? 'before').toLowerCase();
   if (phase !== 'before' && phase !== 'after') {
@@ -199,6 +245,12 @@ export function runCheck(reproCmdOrScript, options = {}) {
   }
 
   const repoDir = path.resolve(options.repoDir ?? process.cwd());
+  const reproDir = path.join(repoDir, '.reprokit');
+  const proofPath = path.join(reproDir, 'proof.json');
+  const existing = fs.existsSync(proofPath) ? readProof(proofPath) : {};
+
+  const revision = startingRevision(repoDir);
+  const expectedOutput = phase === 'before' ? options.expectOutput?.trim() || null : null;
   const commandRunner = options.commandRunner ?? executeReproCommand;
   const runResult = commandRunner(reproCmdOrScript, {
     repoDir,
@@ -207,36 +259,21 @@ export function runCheck(reproCmdOrScript, options = {}) {
     timeoutMs: options.timeoutMs
   });
 
-  let status;
-  let ok;
-  if (phase === 'before') {
-    ok = runResult.exitCode !== 0;
-    status = ok ? 'REPRODUCED' : 'NOT_REPRODUCED';
-  } else {
-    ok = runResult.exitCode === 0;
-    status = ok ? 'VERIFIED_FIXED' : 'STILL_FAILING';
-  }
-
-  const reproDir = path.join(repoDir, '.reprokit');
-  fs.mkdirSync(reproDir, { recursive: true });
-  const proofPath = path.join(reproDir, 'proof.json');
-
-  let existing = {};
-  if (fs.existsSync(proofPath)) {
-    try {
-      existing = JSON.parse(fs.readFileSync(proofPath, 'utf8'));
-    } catch {
-      existing = {};
-    }
-  }
+  const [status, reason] = verdictForRun(phase, runResult, expectedOutput);
 
   const entry = {
+    version: PROOF_VERSION,
     phase,
     status,
-    ok,
+    ok: status === 'REPRODUCED' || status === 'VERIFIED_FIXED',
+    reason,
+    revision,
+    expectedOutput,
     command: runResult.command,
     effectiveCommand: runResult.effectiveCommand,
     exitCode: runResult.exitCode,
+    executionError: runResult.executionError ?? null,
+    signal: runResult.signal ?? null,
     durationMs: runResult.durationMs,
     stdout: runResult.stdout,
     stderr: runResult.stderr,
@@ -244,10 +281,12 @@ export function runCheck(reproCmdOrScript, options = {}) {
     recordedAt: new Date().toISOString()
   };
 
-  const history = Array.isArray(existing.history) ? [...existing.history, entry] : [entry];
+  const previous = existing.history ?? [existing.before, existing.after].filter(Boolean);
+  const history = [...previous, entry];
   const issue = existing.issue ?? loadLatestIssueMetadata(reproDir);
 
   const proof = {
+    ...existing,
     updatedAt: entry.recordedAt,
     repoDir,
     issue,
@@ -256,6 +295,7 @@ export function runCheck(reproCmdOrScript, options = {}) {
     history
   };
 
+  fs.mkdirSync(reproDir, { recursive: true });
   fs.writeFileSync(proofPath, `${JSON.stringify(proof, null, 2)}\n`, 'utf8');
 
   return {
@@ -271,14 +311,17 @@ export function buildSummary(options = {}) {
   const proofPath = path.join(reproDir, 'proof.json');
 
   if (!fs.existsSync(proofPath)) {
-    throw new Error(`No proof file found at ${proofPath}. Run "reprokit check <cmd> --phase before" first.`);
+    throw new Error(`No proof file found at ${proofPath}. Run "reprokit check <cmd> --phase before --expect-output <text>" first.`);
   }
 
-  const proof = JSON.parse(fs.readFileSync(proofPath, 'utf8'));
+  const proof = readProof(proofPath);
   const issue = proof.issue ?? loadLatestIssueMetadata(reproDir);
   const before = proof.before ?? null;
   const after = proof.after ?? null;
-  const ready = Boolean(before?.status === 'REPRODUCED' && after?.status === 'VERIFIED_FIXED');
+  const ready = Boolean(before?.version === PROOF_VERSION && after?.version === PROOF_VERSION &&
+    before.status === 'REPRODUCED' && after.status === 'VERIFIED_FIXED' &&
+    before.revision && after.revision && before.command === after.command &&
+    before.recordedAt <= after.recordedAt && proof.history?.at(-1)?.phase === 'after');
   const verdict = ready ? 'VERIFIED_BEFORE_AND_AFTER' : 'INCOMPLETE_PROOF';
 
   const lines = ['## Reproduction & Fix Proof', ''];
@@ -286,26 +329,30 @@ export function buildSummary(options = {}) {
     lines.push(`- **Issue:** [${issue.ref}](${issue.url}) - ${issue.title}`);
   }
   lines.push(`- **Verdict:** \`${verdict}\``, '');
-  lines.push('| Phase | Command | Exit Code | Status | Duration |');
-  lines.push('| --- | --- | --- | --- | --- |');
+  if (!ready) {
+    lines.push('A complete proof needs a reproduced before run, then a passing after run of the same command, with both starting Git revisions recorded.', '');
+  }
+  lines.push('| Phase | Command | Starting Git Revision | Exit Code | Status | Duration |');
+  lines.push('| --- | --- | --- | --- | --- | --- |');
 
   for (const [label, record] of [
     ['before', before],
     ['after', after]
   ]) {
     if (!record) {
-      lines.push(`| \`${label}\` | (not recorded) | - | \`MISSING\` | - |`);
+      lines.push(`| \`${label}\` | (not recorded) | - | - | \`MISSING\` | - |`);
     } else {
       const escapedCmd = String(record.command).replace(/\|/g, '\\|');
+      const status = record.version === PROOF_VERSION ? record.status : 'UNVERIFIED_LEGACY';
       lines.push(
-        `| \`${label}\` | \`${escapedCmd}\` | \`${record.exitCode}\` | \`${record.status}\` | ${record.durationMs}ms |`
+        `| \`${label}\` | \`${escapedCmd}\` | \`${record.revision ?? 'unavailable'}\` | \`${record.exitCode ?? '-'}\` | \`${status}\` | ${record.durationMs ?? '-'} ms |`
       );
     }
   }
 
   for (const [label, record] of [
-    ['Before (Bug Reproduced)', before],
-    ['After (Fix Verified)', after]
+    ['Before', before],
+    ['After', after]
   ]) {
     if (record && record.output) {
       lines.push('', `<details><summary>${label} Output</summary>`, '', '```text', record.output, '```', '</details>');

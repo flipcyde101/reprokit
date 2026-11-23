@@ -9,13 +9,15 @@ Zero-dependency GitHub issue reproduction scaffolder and fix proof recorder.
 
 Usage:
   reprokit init <issueRefOrUrl> [--repo-dir <dir>] [--json]
-  reprokit check <reproCmdOrScript> [--phase before|after] [--repo-dir <dir>] [--json]
+  reprokit check <reproCmdOrScript> [--phase before|after] [--expect-output <text>] [--timeout-ms <ms>] [--repo-dir <dir>] [--json]
   reprokit summary [--repo-dir <dir>] [--json]
   reprokit --help | --version
 
 Options:
   --repo-dir <dir>        Target repository directory (default: current directory)
   --phase <before|after>  Expected verification phase for check (default: before)
+  --expect-output <text>  Bug-specific literal required to reproduce a before failure
+  --timeout-ms <ms>       Command time limit (default: 60000)
   --json                  Emit structured JSON output
   -h, --help              Show this help text
   -v, --version           Show package version
@@ -53,6 +55,17 @@ function parseCliArgs(argv) {
       flags.phase = argv[++i];
     } else if (arg.startsWith('--phase=')) {
       flags.phase = arg.slice('--phase='.length);
+    } else if (arg === '--expect-output' || arg === '--timeout-ms') {
+      if (!argv[i + 1] || argv[i + 1].startsWith('--')) {
+        throw new Error(`Missing value for ${arg}`);
+      }
+      const value = argv[++i];
+      if (arg === '--expect-output') flags.expectOutput = value;
+      else flags.timeoutMs = value;
+    } else if (arg.startsWith('--expect-output=')) {
+      flags.expectOutput = arg.slice('--expect-output='.length);
+    } else if (arg.startsWith('--timeout-ms=')) {
+      flags.timeoutMs = arg.slice('--timeout-ms='.length);
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown option: ${arg}`);
     } else {
@@ -127,6 +140,8 @@ export async function runCli(argv, options = {}) {
       const result = runCheck(reproTarget, {
         repoDir,
         phase: flags.phase ?? 'before',
+        expectOutput: flags.expectOutput,
+        timeoutMs: flags.timeoutMs === undefined ? undefined : Number(flags.timeoutMs),
         commandRunner: options.commandRunner,
         platform: options.platform,
         env: options.env
@@ -135,7 +150,8 @@ export async function runCli(argv, options = {}) {
         writeOut(`${JSON.stringify(result, null, 2)}\n`);
       } else {
         writeOut(
-          `[${result.status}] phase=${result.phase} exit=${result.exitCode} duration=${result.durationMs}ms (${result.proofPath})\n`
+          `[${result.status}] phase=${result.phase} exit=${result.exitCode ?? '-'} duration=${result.durationMs}ms (${result.proofPath})` +
+          (result.reason ? `\n${result.reason}\n` : '\n')
         );
       }
       return result.ok ? 0 : 1;

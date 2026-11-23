@@ -43,6 +43,12 @@ function makeTempRepo(t) {
   return dir;
 }
 
+function git(repoDir, ...args) {
+  return execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.hooksPath=.git/no-hooks',
+    '-c', 'commit.gpgSign=false', '-c', 'user.name=Fixture',
+    '-c', 'user.email=fixture@example.invalid', ...args], { cwd: repoDir, encoding: 'utf8', windowsHide: true }).trim();
+}
+
 function collectProjectFiles(dir) {
   const results = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -165,10 +171,12 @@ test('init scaffolds issue JSON, repro .mjs script, and Markdown summary with mo
   assert.ok(fs.existsSync(path.join(repoDir, '.reprokit', 'issue-77.json')));
   assert.ok(fs.existsSync(path.join(repoDir, '.reprokit', 'repro-77.mjs')));
   assert.ok(fs.existsSync(path.join(repoDir, '.reprokit', 'issue-77.md')));
+  assert.match(fs.readFileSync(path.join(repoDir, '.reprokit', 'issue-77.md'), 'utf8'), /--expect-output/);
 });
 
 test('check --phase before -> fix -> check --phase after -> summary workflow', async (t) => {
   const repoDir = makeTempRepo(t);
+  git(repoDir, 'init', '-q', '--template=');
 
   await initRepro('acme/parser#88', {
     repoDir,
@@ -196,10 +204,20 @@ test('check --phase before -> fix -> check --phase after -> summary workflow', a
     'utf8'
   );
 
-  const beforeRes = runCheck(reproScriptRel, { repoDir, phase: 'before' });
-  assert.equal(beforeRes.ok, true);
+  git(repoDir, 'add', '--', 'src/tokenizer.js');
+  git(repoDir, 'commit', '-qm', 'Synthetic failing revision');
+  const beforeRevision = git(repoDir, 'rev-parse', 'HEAD');
+  let beforeJson = '';
+  const beforeExit = await runCli(
+    ['check', reproScriptRel, '--phase', 'before', '--repo-dir', repoDir, '--expect-output', 'Error: Crash on ::', '--json'],
+    { stdout: (s) => { beforeJson += s; }, stderr: () => {} }
+  );
+  assert.equal(beforeExit, 0);
+  const beforeRes = JSON.parse(beforeJson);
   assert.equal(beforeRes.status, 'REPRODUCED');
-  assert.notEqual(beforeRes.exitCode, 0);
+  assert.equal(beforeRes.exitCode, 1);
+  assert.equal(beforeRes.revision, beforeRevision);
+  assert.match(beforeRes.stderr, /Error: Crash on ::/);
 
   // Before fixing, running --phase after must fail verification
   const prematureAfter = runCheck(reproScriptRel, { repoDir, phase: 'after' });
@@ -212,6 +230,13 @@ test('check --phase before -> fix -> check --phase after -> summary workflow', a
     'export function tokenize(input) {\n  return input.split(":");\n}\n',
     'utf8'
   );
+  git(repoDir, 'add', '--', 'src/tokenizer.js');
+  git(repoDir, 'commit', '-qm', 'Synthetic passing revision');
+  const afterRevision = git(repoDir, 'rev-parse', 'HEAD');
+
+  fs.writeFileSync(path.join(repoDir, 'unrelated.cjs'), 'process.exit(0);');
+  assert.equal(runCheck('unrelated.cjs', { repoDir, phase: 'after' }).ok, true);
+  assert.equal(buildSummary({ repoDir }).ready, false);
 
   let afterJson = '';
   const afterExit = await runCli(
@@ -227,6 +252,7 @@ test('check --phase before -> fix -> check --phase after -> summary workflow', a
   const afterParsed = JSON.parse(afterJson);
   assert.equal(afterParsed.status, 'VERIFIED_FIXED');
   assert.equal(afterParsed.exitCode, 0);
+  assert.equal(afterParsed.revision, afterRevision);
 
   const summary = buildSummary({ repoDir });
   assert.equal(summary.ready, true);
@@ -234,7 +260,102 @@ test('check --phase before -> fix -> check --phase after -> summary workflow', a
   assert.match(summary.markdown, /acme\/parser#88/);
   assert.match(summary.markdown, /REPRODUCED/);
   assert.match(summary.markdown, /VERIFIED_FIXED/);
+  assert.ok(summary.markdown.includes(beforeRevision) && summary.markdown.includes(afterRevision));
   assert.equal(summary.markdown.includes('\u2014'), false);
+
+  fs.writeFileSync(reproScriptAbs, 'console.error("Error: Crash on ::"); process.exit(1);');
+  assert.equal(runCheck(reproScriptRel, { repoDir, expectOutput: 'Error: Crash on ::' }).ok, true);
+  assert.equal(buildSummary({ repoDir }).ready, false, 'A new before run invalidates a stale after run');
+});
+
+test('exit 1 is not proof without the configured output', (t) => {
+  const repoDir = makeTempRepo(t);
+  fs.writeFileSync(path.join(repoDir, 'failure.cjs'), 'console.error("synthetic unrelated failure"); process.exit(1);');
+  for (const expectOutput of [undefined, 'specific regression marker', '   ']) {
+    const result = runCheck('failure.cjs', { repoDir, expectOutput });
+    assert.equal(result.status, 'NOT_REPRODUCED');
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 1);
+    assert.match(result.stderr, /synthetic unrelated failure/);
+  }
+});
+
+test('a missing shell command is a launch error even if the diagnostic matches the expectation', (t) => {
+  const repoDir = makeTempRepo(t);
+  const result = runCheck('reprokit-no-such-program-4fb24', {
+    repoDir,
+    expectOutput: process.platform === 'win32' ? 'is not recognized' : 'not found'
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 'LAUNCH_ERROR');
+  assert.match(result.stderr, /reprokit-no-such-program-4fb24/);
+});
+
+test('a zero exit never reproduces a failure even if the marker is printed', (t) => {
+  const repoDir = makeTempRepo(t);
+  fs.writeFileSync(path.join(repoDir, 'pass.cjs'), 'console.log("specific regression marker");');
+  const result = runCheck('pass.cjs', { repoDir, expectOutput: 'specific regression marker' });
+  assert.equal(result.status, 'NOT_REPRODUCED');
+  assert.equal(result.ok, false);
+  assert.equal(result.exitCode, 0);
+});
+
+test('timeout is recorded as an execution failure, including for the after phase', async (t) => {
+  const repoDir = makeTempRepo(t);
+  fs.writeFileSync(path.join(repoDir, 'slow.cjs'), 'setTimeout(() => process.exit(1), 2500);');
+  let output = '';
+  const code = await runCli(
+    ['check', 'slow.cjs', '--repo-dir', repoDir, '--phase', 'after', '--timeout-ms=300', '--json'],
+    { stdout: (s) => { output += s; }, stderr: () => {} }
+  );
+  assert.equal(code, 1);
+  const result = JSON.parse(output);
+  assert.equal(result.status, 'TIMED_OUT');
+  assert.equal(result.exitCode, null);
+  assert.equal(result.executionError, 'ETIMEDOUT');
+  assert.equal(buildSummary({ repoDir }).after.status, 'TIMED_OUT');
+});
+
+test('a missing launch directory has no fabricated exit code', (t) => {
+  const repoDir = path.join(makeTempRepo(t), 'missing');
+  const result = runCheck('node --version', { repoDir, expectOutput: 'node' });
+  assert.equal(result.status, 'LAUNCH_ERROR');
+  assert.equal(result.exitCode, null);
+  assert.equal(result.executionError, 'ENOENT');
+});
+
+test('legacy output and history remain available but legacy verdicts do not verify a fix', (t) => {
+  const repoDir = makeTempRepo(t);
+  const proofDir = path.join(repoDir, '.reprokit');
+  fs.mkdirSync(proofDir);
+  const legacy = {
+    before: { phase: 'before', command: 'old.cjs', status: 'REPRODUCED', exitCode: 1, output: 'old failure output' },
+    after: { phase: 'after', command: 'old.cjs', status: 'VERIFIED_FIXED', exitCode: 0, output: 'old pass output' }
+  };
+  const proofPath = path.join(proofDir, 'proof.json');
+  fs.writeFileSync(proofPath, JSON.stringify(legacy));
+  const summary = buildSummary({ repoDir });
+  assert.equal(summary.ready, false);
+  assert.equal(summary.verdict, 'INCOMPLETE_PROOF');
+  assert.match(summary.markdown, /UNVERIFIED_LEGACY/);
+  assert.match(summary.markdown, /old failure output/);
+  assert.match(summary.markdown, /old pass output/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(proofPath, 'utf8')), legacy);
+
+  fs.writeFileSync(path.join(repoDir, 'pass.cjs'), 'process.exit(0);');
+  const next = runCheck('pass.cjs', { repoDir, phase: 'after' });
+  assert.deepEqual(next.proof.history.slice(0, 2), [legacy.before, legacy.after]);
+  assert.equal(buildSummary({ repoDir }).ready, false);
+});
+
+test('unreadable evidence is left in place rather than being silently replaced', (t) => {
+  const repoDir = makeTempRepo(t);
+  const proofDir = path.join(repoDir, '.reprokit');
+  fs.mkdirSync(proofDir);
+  const proofPath = path.join(proofDir, 'proof.json');
+  fs.writeFileSync(proofPath, '{invalid');
+  assert.throws(() => runCheck('node --version', { repoDir, phase: 'after' }), /left unchanged/);
+  assert.equal(fs.readFileSync(proofPath, 'utf8'), '{invalid');
 });
 
 test('normalizeCommandForPlatform rewrites leading npm/npx to .cmd on win32', () => {
